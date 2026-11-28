@@ -1,0 +1,121 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Finds the project. Three layouts are supported:
+      #  1) flat files in the repository root, where "__" in a file name stands for "/"
+      #     (example: app__src__main__AndroidManifest.xml -> app/src/main/AndroidManifest.xml)
+      #  2) a ZIP file in the repository root
+      #  3) a normal project folder
+      - name: Locate project
+        run: |
+          set -e
+          P="$RUNNER_TEMP/project"
+          mkdir -p "$P"
+          if ls app__* >/dev/null 2>&1; then
+            echo "Flat files found: rebuilding folders from file names"
+            find . -maxdepth 1 -type f | while read -r f; do
+              f="${f#./}"
+              dest="${f//__//}"
+              mkdir -p "$P/$(dirname "$dest")"
+              cp "$f" "$P/$dest"
+            done
+            # Files deleted in newer versions: ignore old copies still sitting in the repository,
+            # so an upload that did not remove them cannot break the build.
+            rm -f "$P/app/src/main/java/com/basira/assistant/ClaudeVision.kt"
+            ROOT="$P"
+          elif ls *.zip >/dev/null 2>&1; then
+            ZIP=$(ls -1 *.zip | head -n 1)
+            echo "Using ZIP: $ZIP"
+            unzip -q -o "$ZIP" -d "$P"
+            SETTINGS=$(find "$P" -name settings.gradle.kts | head -n 1)
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::The ZIP does not contain settings.gradle.kts."
+              exit 1
+            fi
+            ROOT=$(dirname "$SETTINGS")
+          elif [ -f settings.gradle.kts ] && [ -f app/build.gradle.kts ]; then
+            ROOT="$GITHUB_WORKSPACE"
+          else
+            echo "::error::No project found. Upload the project files to the repository root."
+            exit 1
+          fi
+          for need in settings.gradle.kts build.gradle.kts gradle.properties app/build.gradle.kts app/basira.jks app/src/main/AndroidManifest.xml; do
+            if [ ! -f "$ROOT/$need" ]; then
+              echo "::error::Missing file in the project: $need"
+              exit 1
+            fi
+          done
+          echo "Project root: $ROOT"
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      # Builds the Open Images detector (601 everyday things) as an ONNX file that is bundled in the app.
+      # If this step fails the build still succeeds; the app then works with the smaller models only.
+      - name: Build Open Images detector model
+        continue-on-error: true
+        run: |
+          set -e
+          A="$PROJECT_ROOT/app/src/main/assets"
+          mkdir -p "$A"
+          W="$RUNNER_TEMP/oiv7"
+          mkdir -p "$W"
+          cd "$W"
+          python -m pip install --quiet torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet ultralytics onnx
+          curl -fsSL -o yolov8s-oiv7.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s-oiv7.pt
+          python - <<'PY'
+          from ultralytics import YOLO
+          m = YOLO("yolov8s-oiv7.pt")
+          names = [m.names[i] for i in range(len(m.names))]
+          open("oiv7_names.txt", "w", encoding="utf-8").write("\n".join(names))
+          print("classes:", len(names))
+          m.export(format="onnx", imgsz=640, opset=12, simplify=False)
+          PY
+          ls -l
+          cp yolov8s-oiv7.onnx "$A/oiv7.onnx"
+          cp oiv7_names.txt "$A/oiv7_names.txt"
+          ls -l "$A"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build signed release APK
+        run: cd "$PROJECT_ROOT" && gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: cp "$PROJECT_ROOT/app/build/outputs/apk/release/app-release.apk" Basira.apk
+
+      # Direct download: the Releases page of the repository, file Basira.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Basira build ${{ github.run_number }}
+          body: "Basira app. Download the file Basira.apk and install it on the phone."
+          files: Basira.apk
+
+      # Backup copy (needs a GitHub login to download)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basira-APK
+          path: Basira.apk
+          
