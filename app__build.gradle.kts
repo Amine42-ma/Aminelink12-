@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -71,7 +73,7 @@ val downloadDetectorModel = tasks.register("downloadDetectorModel") {
             val target = File(assetsDir, name)
             if (target.exists() && target.length() > 500_000L) continue
             try {
-                val conn = java.net.URL(link).openConnection()
+                val conn = URL(link).openConnection()
                 conn.connectTimeout = 20000
                 conn.readTimeout = 60000
                 conn.getInputStream().use { input ->
